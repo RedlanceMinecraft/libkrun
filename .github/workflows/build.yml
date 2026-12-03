@@ -24,7 +24,7 @@ jobs:
 
   build-macos:
     needs: build-init
-    runs-on: macos-15
+    runs-on: [ self-hosted, macOS, ARM64 ]
     permissions:
       contents: write
     steps:
@@ -37,12 +37,14 @@ jobs:
         env:
           KRUN_INIT_BINARY_PATH: ${{ github.workspace }}/krun-init-aarch64
         run: |
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
           chmod +x "$KRUN_INIT_BINARY_PATH"
           cargo build --release -p libkrun --features blk,net
           cargo test --release -p krun-devices -p krun-utils -p libkrun --features blk,net
       - name: Package
         run: |
           FULL_VER=$(grep '^FULL_VERSION=' Makefile | cut -d= -f2)
+          rm -rf dist libkrun-macos-arm64.tar.gz
           mkdir -p dist/lib dist/include
           cp target/release/libkrun.dylib "dist/lib/libkrun.${FULL_VER}.dylib"
           install_name_tool -id @rpath/libkrun.1.dylib "dist/lib/libkrun.${FULL_VER}.dylib"
@@ -62,8 +64,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" libkrun-macos-arm64.tar.gz \
-            --title "$GITHUB_REF_NAME" --generate-notes
+          export PATH="/opt/homebrew/bin:$PATH"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" libkrun-macos-arm64.tar.gz --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" libkrun-macos-arm64.tar.gz \
+              --title "$GITHUB_REF_NAME" --generate-notes
+          fi
 
   tap:
     needs: build-macos
