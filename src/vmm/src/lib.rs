@@ -434,6 +434,11 @@ impl Vmm {
             }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn scrub_host_ptes(&self) {
+        self.vm.scrub_host_ptes();
+    }
 }
 
 impl Subscriber for Vmm {

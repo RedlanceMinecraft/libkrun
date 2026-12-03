@@ -27,12 +27,88 @@ pub fn start_worker_thread(
     std::thread::Builder::new()
         .name("vmm worker".into())
         .spawn(move || {
-            // This ends once every sender is gone, as no message can arrive anymore.
-            for message in receiver {
-                let Some(vmm) = vmm.upgrade() else {
-                    break;
+            #[cfg(target_os = "macos")]
+            {
+                use crossbeam_channel::RecvTimeoutError;
+                use std::time::{Duration, Instant};
+
+                const SCRUB_INTERVAL: Duration = Duration::from_secs(2);
+                const FORCED_SCRUB_INTERVAL: Duration = Duration::from_secs(30);
+                const SCRUB_GROWTH_THRESHOLD: u64 = 4 << 20;
+
+                let mut last_tick = Instant::now();
+                let mut last_forced_scrub = Instant::now();
+                let mut last_scrub_fp = crate::macos::vstate::current_phys_footprint().unwrap_or(0);
+                let mut saw_reclaim = false;
+
+                let maybe_scrub = |guard: &super::Vmm,
+                                   last_scrub_fp: &mut u64,
+                                   last_forced_scrub: &mut Instant,
+                                   saw_reclaim: &mut bool| {
+                    let fp = crate::macos::vstate::current_phys_footprint();
+                    let grew = fp.is_none_or(|cur| cur >= last_scrub_fp.saturating_add(SCRUB_GROWTH_THRESHOLD));
+                    let forced = last_forced_scrub.elapsed() >= FORCED_SCRUB_INTERVAL;
+                    if *saw_reclaim || grew || forced {
+                        guard.scrub_host_ptes();
+                        *last_scrub_fp =
+                            crate::macos::vstate::current_phys_footprint().unwrap_or(fp.unwrap_or(0));
+                        *last_forced_scrub = Instant::now();
+                        *saw_reclaim = false;
+                    } else if let Some(cur) = fp {
+                        if cur < *last_scrub_fp {
+                            *last_scrub_fp = cur;
+                        }
+                    }
                 };
-                vmm.lock().unwrap().match_worker_message(message);
+
+                loop {
+                    let wait = SCRUB_INTERVAL.saturating_sub(last_tick.elapsed());
+                    match receiver.recv_timeout(wait) {
+                        Ok(message) => {
+                            let Some(vmm) = vmm.upgrade() else {
+                                break;
+                            };
+                            if matches!(message, WorkerMessage::ReclaimMemory(..)) {
+                                saw_reclaim = true;
+                            }
+                            let mut guard = vmm.lock().unwrap();
+                            guard.match_worker_message(message);
+                            if last_tick.elapsed() >= SCRUB_INTERVAL {
+                                maybe_scrub(
+                                    &guard,
+                                    &mut last_scrub_fp,
+                                    &mut last_forced_scrub,
+                                    &mut saw_reclaim,
+                                );
+                                last_tick = Instant::now();
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            let Some(vmm) = vmm.upgrade() else {
+                                break;
+                            };
+                            let guard = vmm.lock().unwrap();
+                            maybe_scrub(
+                                &guard,
+                                &mut last_scrub_fp,
+                                &mut last_forced_scrub,
+                                &mut saw_reclaim,
+                            );
+                            last_tick = Instant::now();
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // This ends once every sender is gone, as no message can arrive anymore.
+                for message in receiver {
+                    let Some(vmm) = vmm.upgrade() else {
+                        break;
+                    };
+                    vmm.lock().unwrap().match_worker_message(message);
+                }
             }
         })?;
     Ok(())

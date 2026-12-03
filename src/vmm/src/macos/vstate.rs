@@ -151,9 +151,79 @@ pub fn map_guest_ram_in_blocks(guest_mem: &GuestMemoryMmap, ram: Range<u64>) -> 
     Ok(())
 }
 
+const VM_FLAGS_FIXED: libc::c_int = 0x0000;
+const VM_FLAGS_ANYWHERE: libc::c_int = 0x0001;
+const VM_FLAGS_OVERWRITE: libc::c_int = 0x4000;
+const VM_INHERIT_NONE: u32 = 2;
+const SCRUB_CHUNK_BYTES: u64 = 256 << 20;
+const RUSAGE_INFO_V4: libc::c_int = 4;
+const RI_PHYS_FOOTPRINT_OFFSET: usize = 72;
+
+unsafe extern "C" {
+    fn mach_task_self() -> libc::mach_port_t;
+    fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut u8) -> libc::c_int;
+    fn mach_vm_remap(
+        target_task: libc::mach_port_t,
+        target_address: *mut u64,
+        size: u64,
+        mask: u64,
+        flags: libc::c_int,
+        src_task: libc::mach_port_t,
+        src_address: u64,
+        copy: libc::c_int,
+        cur_protection: *mut i32,
+        max_protection: *mut i32,
+        inheritance: u32,
+    ) -> i32;
+    fn mach_vm_deallocate(target_task: libc::mach_port_t, address: u64, size: u64) -> i32;
+}
+
+/// Returns the current process `ri_phys_footprint` (bytes) from XNU.
+pub(crate) fn current_phys_footprint() -> Option<u64> {
+    let mut buf = [0u8; 512];
+    let ret = unsafe { proc_pid_rusage(libc::getpid(), RUSAGE_INFO_V4, buf.as_mut_ptr()) };
+    if ret != 0 {
+        return None;
+    }
+    Some(u64::from_ne_bytes(
+        buf[RI_PHYS_FOOTPRINT_OFFSET..RI_PHYS_FOOTPRINT_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    ))
+}
+
+/// Untouched virtual alias of a guest RAM region used to atomically flush stale
+/// host Stage-1 PTEs via `mach_vm_remap(VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE)`.
+///
+/// XNU's `Hypervisor.framework` double-counts any guest RAM page that has both a
+/// Stage-2 PTE (from vCPU accesses) and a host Stage-1 PTE (from virtio DMA) in
+/// `phys_footprint`, `RSS`, and `CMPRS`. Overwriting the host mapping from its
+/// untouched shadow alias removes only the stale Stage-1 PTEs atomically under
+/// the kernel `vm_map` lock without pausing vCPUs, discarding guest data, or
+/// causing `SIGSEGV` in concurrent host DMA threads.
+#[derive(Debug)]
+struct ShadowRegion {
+    guest_start: u64,
+    host_start: u64,
+    shadow_start: u64,
+    len: u64,
+}
+
 /// A wrapper around creating and using a VM.
 pub struct Vm {
     hvf_vm: HvfVm,
+    shadow_regions: Vec<ShadowRegion>,
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        let task = unsafe { mach_task_self() };
+        for r in self.shadow_regions.drain(..) {
+            unsafe {
+                mach_vm_deallocate(task, r.shadow_start, r.len);
+            }
+        }
+    }
 }
 
 impl Vm {
@@ -161,11 +231,145 @@ impl Vm {
     pub fn new(arch_mem_info: &mut ArchMemoryInfo, nested_enabled: bool) -> Result<Self> {
         let hvf_vm = HvfVm::new(arch_mem_info, nested_enabled).map_err(Error::VmSetup)?;
 
-        Ok(Vm { hvf_vm })
+        Ok(Vm {
+            hvf_vm,
+            shadow_regions: Vec::new(),
+        })
     }
 
     pub fn hvf_vm(&self) -> &HvfVm {
         &self.hvf_vm
+    }
+
+    /// Creates untouched shadow aliases covering guest RAM in `ram` so
+    /// [`Vm::scrub_host_ptes`] can atomically drop stale Stage-1 host PTEs.
+    pub fn init_host_shadow_regions(&mut self, guest_mem: &GuestMemoryMmap, ram: Range<u64>) {
+        if ram.is_empty() {
+            return;
+        }
+        let task = unsafe { mach_task_self() };
+        for region in guest_mem.iter() {
+            let start = region.start_addr().raw_value().max(ram.start);
+            let end = (region.start_addr().raw_value() + region.len()).min(ram.end);
+            if start >= end {
+                continue;
+            }
+            let len = end - start;
+            let Ok(host_addr) = guest_mem.get_host_address(GuestAddress(start)) else {
+                continue;
+            };
+            let mut shadow_addr: u64 = 0;
+            let mut cur_prot: i32 = 0;
+            let mut max_prot: i32 = 0;
+            let kr = unsafe {
+                mach_vm_remap(
+                    task,
+                    &mut shadow_addr,
+                    len,
+                    0,
+                    VM_FLAGS_ANYWHERE,
+                    task,
+                    host_addr as u64,
+                    0, // copy = FALSE: alias the exact same VM objects
+                    &mut cur_prot,
+                    &mut max_prot,
+                    VM_INHERIT_NONE,
+                )
+            };
+            if kr == 0 {
+                self.shadow_regions.push(ShadowRegion {
+                    guest_start: start,
+                    host_start: host_addr as u64,
+                    shadow_start: shadow_addr,
+                    len,
+                });
+            } else {
+                warn!("mach_vm_remap shadow init failed for guest {start:#x} len {len:#x}: kr={kr}");
+            }
+        }
+    }
+
+    /// Atomically removes stale host Stage-1 PTEs across guest RAM to prevent
+    /// XNU `Hypervisor.framework` from double-counting pages in `phys_footprint`.
+    pub fn scrub_host_ptes(&self) {
+        if self.shadow_regions.is_empty() {
+            return;
+        }
+        let task = unsafe { mach_task_self() };
+        for r in &self.shadow_regions {
+            let mut off: u64 = 0;
+            while off < r.len {
+                let chunk = (r.len - off).min(SCRUB_CHUNK_BYTES);
+                let mut dst = r.host_start + off;
+                let mut cur_prot: i32 = 0;
+                let mut max_prot: i32 = 0;
+                let kr = unsafe {
+                    mach_vm_remap(
+                        task,
+                        &mut dst,
+                        chunk,
+                        0,
+                        VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                        task,
+                        r.shadow_start + off,
+                        0,
+                        &mut cur_prot,
+                        &mut max_prot,
+                        VM_INHERIT_NONE,
+                    )
+                };
+                if kr != 0 {
+                    warn!(
+                        "scrub_host_ptes failed at guest {:#x} len {:#x}: kr={kr}",
+                        r.guest_start + off,
+                        chunk
+                    );
+                    break;
+                }
+                off += chunk;
+            }
+        }
+    }
+
+    fn sync_shadow_after_reclaim(&self, guest_addr: u64, host_addr: u64, len: u64) {
+        if self.shadow_regions.is_empty() {
+            return;
+        }
+        let task = unsafe { mach_task_self() };
+        let end = guest_addr + len;
+        for r in &self.shadow_regions {
+            let r_end = r.guest_start + r.len;
+            let start = guest_addr.max(r.guest_start);
+            let stop = end.min(r_end);
+            if start >= stop {
+                continue;
+            }
+            let sub_len = stop - start;
+            let mut shadow_dst = r.shadow_start + (start - r.guest_start);
+            let src = host_addr + (start - guest_addr);
+            let mut cur_prot: i32 = 0;
+            let mut max_prot: i32 = 0;
+            let kr = unsafe {
+                mach_vm_remap(
+                    task,
+                    &mut shadow_dst,
+                    sub_len,
+                    0,
+                    VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                    task,
+                    src,
+                    0,
+                    &mut cur_prot,
+                    &mut max_prot,
+                    VM_INHERIT_NONE,
+                )
+            };
+            if kr != 0 {
+                warn!(
+                    "sync_shadow_after_reclaim failed at guest {start:#x} len {sub_len:#x}: kr={kr}"
+                );
+            }
+        }
     }
 
     /// Initializes the guest memory.
@@ -269,7 +473,12 @@ impl Vm {
         // SAFETY: the range is within one region of guest memory, so only guest memory is
         // replaced, and it stays mapped for the VMM's accesses.
         let reclaimed = match unsafe { map_fresh_blocks(host_addr, guest_addr, len) } {
-            Ok(()) => true,
+            Ok(()) => {
+                // Mirror the fresh blocks into our untouched shadow alias so XNU drops
+                // the shadow's references to the old 2 MiB VM objects immediately.
+                self.sync_shadow_after_reclaim(guest_addr, host_addr as u64, len);
+                true
+            }
             Err(e) => {
                 error!("Error replacing guest memory: {e}");
                 false
@@ -1093,6 +1302,153 @@ mod tests {
             orphans >= 2 * MIB,
             "only {orphans} bytes of the replaced range are still in the object"
         );
+    }
+
+    #[test]
+    fn test_scrub_host_ptes_and_reclaim_with_shadow() {
+        let mut vm = test_vm();
+        let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (3 << 30), 16 * MIB);
+        map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
+        vm.memory_init(&gm).unwrap();
+        vm.init_host_shadow_regions(&gm, ram.clone());
+
+        let fp_before_touch = current_phys_footprint().unwrap();
+        // Host writes populate Stage-1 host PTEs across all 16 MiB.
+        touch(&gm, ram.clone(), 0x5a);
+        let fp_after_touch = current_phys_footprint().unwrap();
+        assert!(
+            fp_after_touch >= fp_before_touch + 12 * MIB,
+            "expected phys_footprint to grow after host touch: before={fp_before_touch} after={fp_after_touch}"
+        );
+
+        // Scrubbing atomically drops host Stage-1 PTEs while keeping data intact in the VM objects.
+        vm.scrub_host_ptes();
+        let fp_after_scrub = current_phys_footprint().unwrap();
+        assert!(
+            fp_after_scrub + 12 * MIB <= fp_after_touch,
+            "expected phys_footprint to drop after scrub: before_scrub={fp_after_touch} after_scrub={fp_after_scrub}"
+        );
+        assert!(reads(&gm, ram.clone(), 0x5a));
+
+        // Reclaiming blocks while shadow aliases exist must release the old VM objects immediately.
+        let run = ram.start + 2 * MIB..ram.start + 8 * MIB;
+        assert!(vm
+            .reclaim_memory(&gm, run.start, run.end - run.start)
+            .unwrap());
+        assert_blocks_are_empty(&gm, run.clone());
+        assert!(reads(&gm, run.clone(), 0));
+        assert!(reads(&gm, ram.start..run.start, 0x5a));
+        assert!(reads(&gm, run.end..ram.end, 0x5a));
+
+        vm.hvf_vm
+            .unmap_memory(ram.start, ram.end - ram.start)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_scrub_host_ptes_in_contiguous_default_mode() {
+        let mut vm = test_vm();
+        // Contiguous RAM (MODE_DEFAULT — no map_guest_ram_in_blocks).
+        let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (4 << 30), 16 * MIB);
+        vm.memory_init(&gm).unwrap();
+        vm.init_host_shadow_regions(&gm, ram.clone());
+
+        let fp0 = current_phys_footprint().unwrap();
+        touch(&gm, ram.clone(), 0x3c);
+        let fp1 = current_phys_footprint().unwrap();
+        assert!(fp1 >= fp0 + 12 * MIB, "fp0={fp0} fp1={fp1}");
+
+        vm.scrub_host_ptes();
+        let fp2 = current_phys_footprint().unwrap();
+        assert!(fp2 + 12 * MIB <= fp1, "fp1={fp1} fp2={fp2}");
+        assert!(reads(&gm, ram.clone(), 0x3c));
+
+        vm.hvf_vm
+            .unmap_memory(ram.start, ram.end - ram.start)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_init_host_shadow_regions_leaves_non_ram_regions_alone() {
+        let mut vm = test_vm();
+        let base = DRAM_MEM_START_EFI + (5 << 30);
+        let firmware = base..base + 4 * MIB;
+        let ram = base + 8 * MIB..base + 16 * MIB;
+        let dax = base + 20 * MIB..base + 24 * MIB;
+        let gm = GuestMemoryMmap::from_ranges(&[
+            (GuestAddress(firmware.start), 4 * MIB as usize),
+            (GuestAddress(ram.start), 8 * MIB as usize),
+            (GuestAddress(dax.start), 4 * MIB as usize),
+        ])
+        .unwrap();
+        map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
+        vm.memory_init(&gm).unwrap();
+        vm.init_host_shadow_regions(&gm, ram.clone());
+
+        assert_eq!(vm.shadow_regions.len(), 1);
+        assert_eq!(vm.shadow_regions[0].guest_start, ram.start);
+        assert_eq!(vm.shadow_regions[0].len, ram.end - ram.start);
+
+        touch(&gm, firmware.clone(), 0x11);
+        touch(&gm, ram.clone(), 0x22);
+        touch(&gm, dax.clone(), 0x33);
+        vm.scrub_host_ptes();
+
+        assert!(reads(&gm, firmware.clone(), 0x11));
+        assert!(reads(&gm, ram.clone(), 0x22));
+        assert!(reads(&gm, dax.clone(), 0x33));
+
+        vm.hvf_vm.unmap_memory(firmware.start, 4 * MIB).unwrap();
+        vm.hvf_vm.unmap_memory(ram.start, 8 * MIB).unwrap();
+        vm.hvf_vm.unmap_memory(dax.start, 4 * MIB).unwrap();
+    }
+
+    #[test]
+    fn test_scrub_host_ptes_concurrent_host_rw_zero_corruption() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut vm = test_vm();
+        let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (6 << 30), 16 * MIB);
+        map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
+        vm.memory_init(&gm).unwrap();
+        vm.init_host_shadow_regions(&gm, ram.clone());
+        touch(&gm, ram.clone(), 0x77);
+
+        let base_ptr = host_addr(&gm, ram.start) as usize;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for tid in 0..4usize {
+            let stop = stop.clone();
+            threads.push(thread::spawn(move || {
+                // Each thread owns disjoint 4 MiB slice and repeatedly verifies/updates every page.
+                let slice_start = base_ptr + tid * (4 * MIB as usize);
+                let mut val = 0x77u8;
+                while !stop.load(Ordering::Relaxed) {
+                    let next = val.wrapping_add(1);
+                    for off in (0..(4 * MIB as usize)).step_by(16384) {
+                        let ptr = (slice_start + off) as *mut u8;
+                        unsafe {
+                            assert_eq!(std::ptr::read_volatile(ptr), val);
+                            std::ptr::write_volatile(ptr, next);
+                        }
+                    }
+                    val = next;
+                }
+            }));
+        }
+
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(5));
+            vm.scrub_host_ptes();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for t in threads {
+            t.join().expect("concurrent host rw thread panicked during scrub");
+        }
+
+        vm.hvf_vm
+            .unmap_memory(ram.start, ram.end - ram.start)
+            .unwrap();
     }
 
     #[cfg(target_arch = "x86_64")]

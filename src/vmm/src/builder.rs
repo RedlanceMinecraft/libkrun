@@ -1671,6 +1671,10 @@ pub(crate) fn setup_vm(
     vm.memory_init(guest_memory)
         .map_err(Error::Vm)
         .map_err(StartMicrovmError::Internal)?;
+    vm.init_host_shadow_regions(
+        guest_memory,
+        arch_mem_info.ram_start_addr..arch_mem_info.ram_last_addr,
+    );
     Ok(vm)
 }
 
