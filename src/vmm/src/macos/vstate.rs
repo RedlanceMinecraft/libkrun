@@ -204,8 +204,14 @@ impl Vm {
         }
 
         if let Err(e) = self.hvf_vm.map_memory(host_addr, guest_addr, len) {
-            error!("Error adding memory map: {e:?}");
-            reply_sender.send(false).unwrap();
+            // Read-only host mappings (e.g. virtio-fs DAX read-only files) reject HV_MEMORY_WRITE;
+            // fall back to HV_MEMORY_READ | HV_MEMORY_EXEC.
+            if let Err(e_ro) = self.hvf_vm.map_memory_ro(host_addr, guest_addr, len) {
+                error!("Error adding memory map: {e:?} (ro fallback: {e_ro:?})");
+                reply_sender.send(false).unwrap();
+            } else {
+                reply_sender.send(true).unwrap();
+            }
         } else {
             reply_sender.send(true).unwrap();
         }

@@ -2743,17 +2743,7 @@ impl FileSystem for PassthroughFs {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
         }
 
-        let open_flags = if (flags & fuse::SetupmappingFlags::WRITE.bits()) != 0 {
-            libc::O_RDWR
-        } else {
-            libc::O_RDONLY
-        };
-
-        let prot_flags = if (flags & fuse::SetupmappingFlags::WRITE.bits()) != 0 {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else {
-            libc::PROT_READ
-        };
+        let want_write = (flags & fuse::SetupmappingFlags::WRITE.bits()) != 0;
 
         if (moffset + len) > shm_size {
             return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
@@ -2763,7 +2753,20 @@ impl FileSystem for PassthroughFs {
 
         debug!("setupmapping: ino {inode:?} guest_addr={guest_addr:x} len={len}");
 
-        let file = self.open_inode(inode, open_flags)?;
+        // Prefer O_RDWR + PROT_READ|PROT_WRITE when possible so hv_vm_map(RWX) succeeds even if
+        // the guest's first page fault on a writable file is a read; fall back to read-only if
+        // the file cannot be opened for writing.
+        let (file, prot_flags) = if want_write {
+            (
+                self.open_inode(inode, libc::O_RDWR)?,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        } else {
+            match self.open_inode(inode, libc::O_RDWR) {
+                Ok(f) => (f, libc::PROT_READ | libc::PROT_WRITE),
+                Err(_) => (self.open_inode(inode, libc::O_RDONLY)?, libc::PROT_READ),
+            }
+        };
         let fd = file.as_raw_fd();
 
         let host_addr = unsafe {
