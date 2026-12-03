@@ -106,7 +106,12 @@ impl MuxerThread {
         }
     }
 
-    fn process_proxy_update(&self, id: u64, update: ProxyUpdate, thread_rng: &mut ThreadRng) {
+    fn process_proxy_update(
+        &self,
+        id: u64,
+        update: ProxyUpdate,
+        thread_rng: &mut ThreadRng,
+    ) -> bool {
         if let Some(polling) = update.polling {
             self.update_polling(polling.0, polling.1, polling.2);
         }
@@ -169,10 +174,7 @@ impl MuxerThread {
             should_signal = true;
         }
 
-        if should_signal {
-            debug!("signal IRQ");
-            self.interrupt.signal_used_queue();
-        }
+        should_signal
     }
 
     fn create_lisening_ipc_sockets(&self) {
@@ -201,17 +203,18 @@ impl MuxerThread {
     fn work(self) {
         let mut thread_rng = rng();
         self.create_lisening_ipc_sockets();
+        let mut epoll_events = [EpollEvent::new(EventSet::empty(), 0); 64];
         loop {
             if self.drain_rxq() {
                 self.interrupt.signal_used_queue();
             }
 
-            let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
             match self
                 .epoll
                 .wait(epoll_events.len(), -1, epoll_events.as_mut_slice())
             {
                 Ok(ev_cnt) => {
+                    let mut should_signal = false;
                     for ev in &epoll_events[0..ev_cnt] {
                         debug!("Event: ev.data={} ev.fd={}", ev.data(), ev.fd());
                         let evset = EventSet::from_bits(ev.events).unwrap();
@@ -229,8 +232,12 @@ impl MuxerThread {
                         });
 
                         if let Some(update) = update {
-                            self.process_proxy_update(id, update, &mut thread_rng);
+                            should_signal |= self.process_proxy_update(id, update, &mut thread_rng);
                         }
+                    }
+                    if should_signal {
+                        debug!("signal IRQ");
+                        self.interrupt.signal_used_queue();
                     }
                 }
                 Err(e) => {

@@ -171,7 +171,8 @@ impl Epoll {
 
         match operation {
             ControlOperation::Add | ControlOperation::Modify => {
-                let mut kevs: Vec<Kevent> = Vec::new();
+                let mut kevs = [Kevent::default(); 2];
+                let mut n = 0usize;
                 let clear = if eset.contains(EventSet::EDGE_TRIGGERED) {
                     libc::EV_CLEAR
                 } else {
@@ -179,27 +180,29 @@ impl Epoll {
                 };
                 if eset.contains(EventSet::IN) {
                     debug!("add fd in: {fd}");
-                    kevs.push(Kevent::new(
+                    kevs[n] = Kevent::new(
                         fd as usize,
                         libc::EVFILT_READ,
                         libc::EV_ADD | clear,
                         event.u64,
-                    ));
+                    );
+                    n += 1;
                 }
                 if eset.contains(EventSet::OUT) {
                     debug!("add fd out: {fd}");
-                    kevs.push(Kevent::new(
+                    kevs[n] = Kevent::new(
                         fd as usize,
                         libc::EVFILT_WRITE,
                         libc::EV_ADD | clear,
                         event.u64,
-                    ));
+                    );
+                    n += 1;
                 }
                 let ret = unsafe {
                     libc::kevent(
                         self.queue,
                         kevs.as_ptr() as *const libc::kevent,
-                        kevs.len() as i32,
+                        n as i32,
                         ptr::null_mut(),
                         0,
                         ptr::null(),
@@ -208,46 +211,37 @@ impl Epoll {
                 assert_eq!(ret, 0);
             }
             ControlOperation::Delete => {
-                let mut kevs: Vec<Kevent> = Vec::new();
+                let mut kevs = [Kevent::default(); 2];
+                let mut n = 0usize;
                 if eset.bits() == 0 {
                     debug!("remove fd in and out: {fd}");
-                    kevs.push(Kevent::new(
-                        fd as usize,
-                        libc::EVFILT_READ,
-                        libc::EV_DELETE,
-                        event.u64,
-                    ));
-                    kevs.push(Kevent::new(
-                        fd as usize,
-                        libc::EVFILT_WRITE,
-                        libc::EV_DELETE,
-                        event.u64,
-                    ));
+                    kevs[0] = Kevent::new(fd as usize, libc::EVFILT_READ, libc::EV_DELETE, event.u64);
+                    kevs[1] =
+                        Kevent::new(fd as usize, libc::EVFILT_WRITE, libc::EV_DELETE, event.u64);
+                    n = 2;
                 } else {
                     if eset.contains(EventSet::IN) {
                         debug!("remove fd in: {fd}");
-                        kevs.push(Kevent::new(
-                            fd as usize,
-                            libc::EVFILT_READ,
-                            libc::EV_DELETE,
-                            event.u64,
-                        ));
+                        kevs[n] =
+                            Kevent::new(fd as usize, libc::EVFILT_READ, libc::EV_DELETE, event.u64);
+                        n += 1;
                     }
                     if eset.contains(EventSet::OUT) {
                         debug!("remove fd out: {fd}");
-                        kevs.push(Kevent::new(
+                        kevs[n] = Kevent::new(
                             fd as usize,
                             libc::EVFILT_WRITE,
                             libc::EV_DELETE,
                             event.u64,
-                        ));
+                        );
+                        n += 1;
                     }
                 }
                 let _ = unsafe {
                     libc::kevent(
                         self.queue,
                         kevs.as_ptr() as *const libc::kevent,
-                        kevs.len() as i32,
+                        n as i32,
                         ptr::null_mut(),
                         0,
                         ptr::null(),
@@ -275,7 +269,16 @@ impl Epoll {
             tv_nsec: 0,
         };
 
-        let mut kevs = vec![Kevent::default(); events.len()];
+        const STACK_CAP: usize = 64;
+        let max_ev = max_events.min(events.len());
+        let mut stack_kevs = [Kevent::default(); STACK_CAP];
+        let mut heap_kevs: Vec<Kevent>;
+        let kevs: &mut [Kevent] = if max_ev <= STACK_CAP {
+            &mut stack_kevs[..max_ev]
+        } else {
+            heap_kevs = vec![Kevent::default(); max_ev];
+            heap_kevs.as_mut_slice()
+        };
         debug!("kevs len: {}", kevs.len());
         let ret = unsafe {
             libc::kevent(
@@ -283,7 +286,7 @@ impl Epoll {
                 ptr::null(),
                 0,
                 kevs.as_mut_ptr() as *mut libc::kevent,
-                max_events as i32,
+                max_ev as i32,
                 &ts as *const libc::timespec,
             )
         };

@@ -105,20 +105,7 @@ impl TsiStreamProxy {
             setsockopt(&fd, sockopt::ReusePort, &true).map_err(ProxyError::SettingReusePort)?;
         }
 
-        #[cfg(target_os = "macos")]
-        {
-            // nix doesn't provide an abstraction for SO_NOSIGPIPE, fall back to libc.
-            let option_value: libc::c_int = 1;
-            unsafe {
-                libc::setsockopt(
-                    fd.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_NOSIGPIPE,
-                    &option_value as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&option_value) as libc::socklen_t,
-                )
-            };
-        }
+        super::tune_stream_socket(fd.as_raw_fd(), family != AddressFamily::Unix);
 
         Ok(TsiStreamProxy {
             id,
@@ -632,27 +619,44 @@ impl Proxy for TsiStreamProxy {
             #[cfg(target_os = "linux")]
             let flags = MsgFlags::MSG_NOSIGNAL;
 
-            match send(self.fd.as_raw_fd(), buf, flags) {
-                Ok(sent) => {
-                    if sent != buf.len() {
-                        error!("couldn't set everything: buf={}, sent={}", buf.len(), sent);
+            let mut total_sent = 0usize;
+            let mut send_err: Option<Errno> = None;
+            while total_sent < buf.len() {
+                match send(self.fd.as_raw_fd(), &buf[total_sent..], flags) {
+                    Ok(0) => break,
+                    Ok(sent) => total_sent += sent,
+                    Err(Errno::EINTR) => continue,
+                    Err(err) => {
+                        send_err = Some(err);
+                        break;
                     }
-                    self.tx_cnt += Wrapping(sent as u32);
-                    sent as i32
                 }
-                Err(err) => {
-                    #[cfg(target_os = "macos")]
-                    let errno = -linux_errno_raw(err as i32);
-                    #[cfg(target_os = "linux")]
-                    let errno = -(err as i32);
-                    errno
+            }
+            if total_sent > 0 {
+                if total_sent != buf.len() {
+                    error!(
+                        "couldn't send everything: buf={}, sent={}",
+                        buf.len(),
+                        total_sent
+                    );
                 }
+                self.tx_cnt += Wrapping(total_sent as u32);
+                total_sent as i32
+            } else if let Some(err) = send_err {
+                #[cfg(target_os = "macos")]
+                let errno = -linux_errno_raw(err as i32);
+                #[cfg(target_os = "linux")]
+                let errno = -(err as i32);
+                errno
+            } else {
+                0
             }
         } else {
             -libc::EINVAL
         };
 
-        if ret > 0 && (self.tx_cnt - self.last_tx_cnt_sent).0 >= self.peer_buf_alloc / 2 {
+        const CREDIT_UPDATE_THRESHOLD: u32 = (defs::CONN_TX_BUF_SIZE / 4) as u32;
+        if ret > 0 && (self.tx_cnt - self.last_tx_cnt_sent).0 >= CREDIT_UPDATE_THRESHOLD {
             debug!(
                 "sending credit update: id={}, tx_cnt={}, last_tx_cnt={}",
                 self.id, self.tx_cnt, self.last_tx_cnt_sent
@@ -924,6 +928,10 @@ impl Proxy for TsiStreamProxy {
                     Ok(accept_fd) => {
                         // Safe because we've just obtained the FD from the `accept` call above.
                         let new_fd = unsafe { OwnedFd::from_raw_fd(accept_fd) };
+                        super::tune_stream_socket(
+                            new_fd.as_raw_fd(),
+                            self.family != AddressFamily::Unix,
+                        );
                         update.new_proxy =
                             Some((self.peer_port, new_fd, self.family, NewProxyType::Tcp));
                     }
