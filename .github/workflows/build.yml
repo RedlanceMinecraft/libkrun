@@ -1,0 +1,100 @@
+name: Build Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-init:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static Linux aarch64 init
+        run: |
+          cc -O2 -static -Wall -o krun-init-aarch64 src/init_blob/init/init.c src/init_blob/init/dhcp.c
+          file krun-init-aarch64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krun-init-aarch64
+          path: krun-init-aarch64
+
+  build-macos:
+    needs: build-init
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: krun-init-aarch64
+          path: .
+      - name: Build and test libkrun (macOS arm64)
+        env:
+          KRUN_INIT_BINARY_PATH: ${{ github.workspace }}/krun-init-aarch64
+        run: |
+          chmod +x "$KRUN_INIT_BINARY_PATH"
+          cargo build --release -p libkrun --features blk,net
+          cargo test --release -p krun-devices -p krun-utils -p libkrun --features blk,net
+      - name: Package
+        run: |
+          FULL_VER=$(grep '^FULL_VERSION=' Makefile | cut -d= -f2)
+          mkdir -p dist/lib dist/include
+          cp target/release/libkrun.dylib "dist/lib/libkrun.${FULL_VER}.dylib"
+          install_name_tool -id @rpath/libkrun.1.dylib "dist/lib/libkrun.${FULL_VER}.dylib"
+          codesign --force -s - "dist/lib/libkrun.${FULL_VER}.dylib"
+          ln -s "libkrun.${FULL_VER}.dylib" dist/lib/libkrun.1.dylib
+          ln -s libkrun.1.dylib dist/lib/libkrun.dylib
+          cp include/libkrun.h dist/include/libkrun.h
+          otool -L "dist/lib/libkrun.${FULL_VER}.dylib"
+          tar -czf libkrun-macos-arm64.tar.gz -C dist lib include
+          shasum -a 256 libkrun-macos-arm64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libkrun-macos-arm64
+          path: libkrun-macos-arm64.tar.gz
+      - if: startsWith(github.ref, 'refs/tags/v')
+        name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" libkrun-macos-arm64.tar.gz \
+            --title "$GITHUB_REF_NAME" --generate-notes
+
+  tap:
+    needs: build-macos
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bump Formula/libkrun.rb
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          ver="${tag#v}"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern libkrun-macos-arm64.tar.gz
+          sha=$(shasum -a 256 libkrun-macos-arm64.tar.gz | awk '{print $1}')
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/libkrun-macos-arm64.tar.gz"
+
+          key=$(mktemp)
+          chmod 600 "$key"
+          printf '%s\n' "$TAP_DEPLOY_KEY" > "$key"
+          trap 'rm -f "$key"' EXIT
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+          git clone -q --depth 1 git@github.com:RedlanceMinecraft/homebrew-tap.git tap
+          perl -pi -e "s|^  url \".*\"|  url \"$url\"|; s|^  version \".*\"|  version \"$ver\"|; s|^  sha256 \".*\"|  sha256 \"$sha\"|" tap/Formula/libkrun.rb
+          if ! git -C tap diff --quiet; then
+            git -C tap -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -qam "libkrun $ver"
+            for _ in 1 2 3 4 5; do
+              git -C tap pull --rebase -q && git -C tap push -q && break
+              sleep 3
+            done
+          fi
