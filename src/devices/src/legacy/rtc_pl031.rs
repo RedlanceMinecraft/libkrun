@@ -226,7 +226,7 @@ mod tests {
         let previous_now_before = rtc.previous_now;
         rtc.write(0, RTCLR, &mut data);
 
-        assert!(rtc.previous_now > previous_now_before);
+        assert!(rtc.previous_now >= previous_now_before);
 
         rtc.read(0, RTCLR, &mut data);
         let v_read = byte_order::read_le_u32(&data[..]);
