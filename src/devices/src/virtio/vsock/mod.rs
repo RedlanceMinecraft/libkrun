@@ -73,7 +73,7 @@ mod defs {
 
     /// Number of virtio queues.
     pub const NUM_QUEUES: usize = 3;
-    const QUEUE_SIZE: u16 = 256;
+    const QUEUE_SIZE: u16 = 512;
     /// Virtio queue config.
     /// There are 3 queues for a virtio device (in this order): RX, TX, Event
     pub static QUEUE_CONFIG: [QueueConfig; NUM_QUEUES] = [QueueConfig::new(QUEUE_SIZE); NUM_QUEUES];
@@ -82,7 +82,7 @@ mod defs {
     pub const MAX_PKT_BUF_SIZE: usize = 64 * 1024;
 
     /// Size of the muxer RX packet queue.
-    pub const MUXER_RXQ_SIZE: usize = 256;
+    pub const MUXER_RXQ_SIZE: usize = 512;
 
     // Kernel side doesn't play nice with us supporting so many bytes
     //pub const CONN_TX_BUF_SIZE: usize = i32::MAX as usize;
@@ -208,6 +208,67 @@ pub enum VsockError {
 }
 
 type Result<T> = std::result::Result<T, VsockError>;
+
+/// Tune stream socket options for low latency and high throughput.
+///
+/// On macOS, `AF_UNIX` stream sockets default to 8 KiB send/receive buffers
+/// (`net.local.stream.sendspace` / `recvspace`), which severely throttles
+/// virtio-vsock throughput. This raises `SO_SNDBUF`/`SO_RCVBUF` using a
+/// fallback ladder, enables `SO_NOSIGPIPE` on macOS, and disables Nagle's
+/// algorithm (`TCP_NODELAY`) for inet stream sockets.
+#[cfg(unix)]
+pub(crate) fn tune_stream_socket(fd: std::os::unix::io::RawFd, is_inet: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&raw const one).cast::<libc::c_void>(),
+                std::mem::size_of_val(&one) as libc::socklen_t,
+            );
+        }
+    }
+
+    const BUF_SIZES: [libc::c_int; 5] = [
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+        512 * 1024,
+        256 * 1024,
+    ];
+    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        for &sz in &BUF_SIZES {
+            let ret = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&raw const sz).cast::<libc::c_void>(),
+                    std::mem::size_of_val(&sz) as libc::socklen_t,
+                )
+            };
+            if ret == 0 {
+                break;
+            }
+        }
+    }
+
+    if is_inet {
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                (&raw const one).cast::<libc::c_void>(),
+                std::mem::size_of_val(&one) as libc::socklen_t,
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod publication_flag_tests {

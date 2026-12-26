@@ -1,0 +1,95 @@
+name: Build Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: [ self-hosted, macOS, ARM64 ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure Rust toolchain
+        run: |
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          elif command -v rustup >/dev/null 2>&1; then
+            rustup update stable --no-self-update
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo --version
+          rustc --version
+      - name: Build and test libkrun (macOS arm64)
+        run: |
+          cargo build --release -p libkrun --features ffi,blk,net
+          cargo test --release -p krun-devices -p krun-utils -p libkrun --features ffi,blk,net
+      - name: Package
+        run: |
+          ABI_VER=$(grep '^ABI_VERSION=' Makefile | cut -d= -f2)
+          FULL_VER=$(grep '^FULL_VERSION=' Makefile | cut -d= -f2)
+          rm -rf dist libkrun-macos-arm64.tar.gz
+          mkdir -p dist/lib dist/include
+          cp target/release/libkrun.dylib "dist/lib/libkrun.${FULL_VER}.dylib"
+          install_name_tool -id "@rpath/libkrun.${ABI_VER}.dylib" "dist/lib/libkrun.${FULL_VER}.dylib"
+          codesign --force -s - "dist/lib/libkrun.${FULL_VER}.dylib"
+          ln -s "libkrun.${FULL_VER}.dylib" "dist/lib/libkrun.${ABI_VER}.dylib"
+          ln -s "libkrun.${ABI_VER}.dylib" dist/lib/libkrun.dylib
+          cp include/libkrun.h dist/include/libkrun.h
+          otool -L "dist/lib/libkrun.${FULL_VER}.dylib"
+          tar -czf libkrun-macos-arm64.tar.gz -C dist lib include
+          shasum -a 256 libkrun-macos-arm64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libkrun-macos-arm64
+          path: libkrun-macos-arm64.tar.gz
+
+  release-and-tap:
+    needs: build-macos
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: libkrun-macos-arm64
+          path: .
+      - name: Publish Release & Bump Formula/libkrun.rb
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          ver="${tag#v}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" libkrun-macos-arm64.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" libkrun-macos-arm64.tar.gz --repo "$GITHUB_REPOSITORY" \
+              --title "$tag" --generate-notes
+          fi
+
+          sha=$(shasum -a 256 libkrun-macos-arm64.tar.gz | awk '{print $1}')
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/libkrun-macos-arm64.tar.gz"
+
+          key=$(mktemp)
+          chmod 600 "$key"
+          printf '%s\n' "$TAP_DEPLOY_KEY" > "$key"
+          trap 'rm -f "$key"' EXIT
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+          git clone -q --depth 1 git@github.com:RedlanceMinecraft/homebrew-tap.git tap
+          perl -pi -e "s|^  url \".*\"|  url \"$url\"|; s|^  version \".*\"|  version \"$ver\"|; s|^  sha256 \".*\"|  sha256 \"$sha\"|; s|libkrun\.1\.dylib|libkrun.2.dylib|g" tap/Formula/libkrun.rb
+          if ! git -C tap diff --quiet; then
+            git -C tap -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -qam "libkrun $ver"
+            for _ in 1 2 3 4 5; do
+              git -C tap pull --rebase -q && git -C tap push -q && break
+              sleep 3
+            done
+          fi

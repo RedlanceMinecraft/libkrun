@@ -45,25 +45,9 @@ pub(crate) fn create_socket(id: u64) -> Result<PlatformHandle, ProxyError> {
         Err(e) => error!("couldn't obtain fd flags id={id}, err={e}"),
     };
 
-    #[cfg(target_os = "macos")]
-    set_nosigpipe(&fd);
+    super::super::tune_stream_socket(fd.as_raw_fd(), false);
 
     Ok(fd)
-}
-
-#[cfg(target_os = "macos")]
-fn set_nosigpipe(fd: &OwnedFd) {
-    // nix doesn't provide an abstraction for SO_NOSIGPIPE, fall back to libc.
-    let option_value: libc::c_int = 1;
-    unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            &option_value as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&option_value) as libc::socklen_t,
-        )
-    };
 }
 
 pub(crate) fn switch_to_connected(proxy: &mut super::UnixProxy) {
@@ -495,9 +479,11 @@ pub(crate) fn new_acceptor_proxy(
         path: path.to_path_buf(),
         identity: (metadata.dev(), metadata.ino()),
     };
+    super::super::tune_stream_socket(proxy.fd.as_raw_fd(), false);
+    let backlog = 128i32.min(libc::SOMAXCONN);
     listen(
         &proxy.fd,
-        Backlog::new(5)
+        Backlog::new(backlog)
             .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?,
     )
     .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
@@ -573,8 +559,7 @@ pub(crate) fn process_acceptor_event(
                 let new_fd = unsafe { OwnedFd::from_raw_fd(accept_fd) };
                 // The guest can keep writing after the host side stops, and the
                 // host side may be gone by then: report EPIPE, don't raise SIGPIPE.
-                #[cfg(target_os = "macos")]
-                set_nosigpipe(&new_fd);
+                super::super::tune_stream_socket(new_fd.as_raw_fd(), false);
                 update.new_proxy = Some((
                     proxy.peer_port,
                     new_fd,

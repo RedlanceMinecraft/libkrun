@@ -106,6 +106,11 @@ impl NetBackend for Unixstream {
     fn raw_socket_fd(&self) -> RawFd {
         sys::raw_socket_fd(&self.fd)
     }
+
+    #[cfg(target_os = "macos")]
+    fn write_retry_delay_us(&self) -> u64 {
+        50
+    }
 }
 
 #[cfg(windows)]

@@ -113,8 +113,9 @@ pub(crate) fn write_loop(stream: &mut Unixstream, buf: &[u8]) -> Result<(), Writ
     while bytes_send < buf.len() {
         match send(stream.fd.as_raw_fd(), &buf[bytes_send..], flags) {
             Ok(size) => bytes_send += size,
+            // macOS returns ENOBUFS (transient mbuf exhaustion) where Linux returns EAGAIN.
             #[allow(unreachable_patterns)]
-            Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK) => {
+            Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK | nix::Error::ENOBUFS) => {
                 if bytes_send == 0 {
                     return Err(WriteError::NothingWritten);
                 } else {
