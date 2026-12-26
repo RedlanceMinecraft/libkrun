@@ -226,7 +226,9 @@ impl NetWorker {
             .try_finish_write(VNET_HDR_LEN, &self.tx_frame_buf[..self.tx_frame_len])
         {
             Ok(()) => self.process_tx_loop(),
-            Err(WriteError::PartialWrite | WriteError::NothingWritten) => {}
+            Err(WriteError::PartialWrite | WriteError::NothingWritten) => {
+                self.tx_has_deferred_frame = true;
+            }
             Err(e @ WriteError::Internal(_)) => {
                 log::error!("Failed to finish write: {e:?}");
             }
@@ -284,9 +286,9 @@ impl NetWorker {
                 Err(TxError::Backend(WriteError::NothingWritten)) => true,
                 Err(e) => {
                     log::error!("Failed to process tx: {e:?}");
-                    false
+                    self.backend.has_unfinished_write()
                 }
-                _ => false,
+                Ok(()) => self.backend.has_unfinished_write(),
             };
 
             let has_new_entries = self.tx_q.queue.enable_notification(&self.mem).unwrap();
@@ -383,7 +385,18 @@ impl NetWorker {
                     break;
                 }
                 Err(e @ WriteError::Internal(_) | e @ WriteError::ProcessNotRunning) => {
-                    return Err(TxError::Backend(e))
+                    // Drop the frame like a NIC would, but always return the descriptor to the
+                    // guest: leaking it stalls the TX queue forever (NETDEV WATCHDOG).
+                    self.tx_frame_len = 0;
+                    tx_queue
+                        .add_used(&self.mem, head_index, 0)
+                        .map_err(TxError::QueueError)?;
+                    if tx_queue.needs_notification(&self.mem).unwrap() {
+                        self.interrupt
+                            .try_signal_used_queue()
+                            .map_err(TxError::DeviceError)?;
+                    }
+                    return Err(TxError::Backend(e));
                 }
             }
         }

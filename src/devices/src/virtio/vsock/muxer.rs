@@ -527,6 +527,8 @@ impl VsockMuxer {
             _ => {
                 if pkt.op() == uapi::VSOCK_OP_RW {
                     self.process_dgram_rw(pkt);
+                } else if pkt.op() == uapi::VSOCK_OP_RST {
+                    debug!("ignoring dgram RST");
                 } else {
                     error!("unexpected dgram pkt: {}", pkt.op());
                 }

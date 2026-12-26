@@ -126,8 +126,9 @@ impl Unixstream {
         while bytes_send < buf.len() {
             match send(self.fd.as_raw_fd(), &buf[bytes_send..], flags) {
                 Ok(size) => bytes_send += size,
+                // macOS returns ENOBUFS (transient mbuf exhaustion) where Linux returns EAGAIN.
                 #[allow(unreachable_patterns)]
-                Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK) => {
+                Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK | nix::Error::ENOBUFS) => {
                     if bytes_send == 0 {
                         return Err(WriteError::NothingWritten);
                     } else {
@@ -218,5 +219,10 @@ impl NetBackend for Unixstream {
 
     fn raw_socket_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_retry_delay_us(&self) -> u64 {
+        50
     }
 }
