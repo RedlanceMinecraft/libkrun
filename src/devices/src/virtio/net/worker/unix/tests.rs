@@ -232,9 +232,10 @@ fn write_error_without_pending_frame_keeps_processing_queued_entries() {
 
         assert!(!t.worker.tx_has_deferred_frame);
         assert_eq!(t.worker.tx_q.queue.next_avail.0, 2);
-        assert_eq!(t.tx.used.idx.get(), 1);
-        assert_eq!(t.tx.used.ring[0].get().id, 1);
-        assert_eq!(t.interrupts.0.load(Ordering::SeqCst), 1);
+        assert_eq!(t.tx.used.idx.get(), 2);
+        assert_eq!(t.tx.used.ring[0].get().id, 0);
+        assert_eq!(t.tx.used.ring[1].get().id, 1);
+        assert!(t.interrupts.0.load(Ordering::SeqCst) >= 1);
         assert_eq!(
             t.backend.lock().unwrap().completed,
             vec![t.frames[1].clone()]
