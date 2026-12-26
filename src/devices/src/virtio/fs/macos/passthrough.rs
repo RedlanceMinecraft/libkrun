@@ -3051,10 +3051,14 @@ impl FileSystem for PassthroughFs {
             return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
         }
 
-        self.map_windows
+        if let Some(old_addr) = self
+            .map_windows
             .lock()
             .unwrap()
-            .insert(guest_addr, host_addr as u64);
+            .insert(guest_addr, host_addr as u64)
+        {
+            unsafe { libc::munmap(old_addr as *mut libc::c_void, len as usize) };
+        }
 
         Ok(())
     }

@@ -935,6 +935,10 @@ impl<'vmm> AttachDevice<'vmm> for FsDevice<'vmm> {
             if let Some(region) = ctx.shm_mapping() {
                 fs.set_shm_mapping(Arc::clone(region));
             }
+            #[cfg(target_os = "macos")]
+            if let Some(map_sender) = ctx.map_sender() {
+                fs.set_map_sender(map_sender);
+            }
         }
 
         ctx.register(self.inner)
