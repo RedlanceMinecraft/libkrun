@@ -221,12 +221,7 @@ pub struct Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        let task = unsafe { mach_task_self() };
-        for r in self.shadow_regions.drain(..) {
-            unsafe {
-                mach_vm_deallocate(task, r.shadow_start, r.len);
-            }
-        }
+        self.clear_host_shadow_regions();
     }
 }
 
@@ -241,9 +236,20 @@ impl Vm {
         })
     }
 
+    /// Releases any previously created host Stage-1 PTE scrub shadow aliases.
+    pub fn clear_host_shadow_regions(&mut self) {
+        let task = unsafe { mach_task_self() };
+        for r in self.shadow_regions.drain(..) {
+            unsafe {
+                mach_vm_deallocate(task, r.shadow_start, r.len);
+            }
+        }
+    }
+
     /// Creates untouched shadow aliases covering guest RAM in `ram` so
     /// [`Vm::scrub_host_ptes`] can atomically drop stale Stage-1 host PTEs.
     pub fn init_host_shadow_regions(&mut self, guest_mem: &GuestMemoryMmap, ram: Range<u64>) {
+        self.clear_host_shadow_regions();
         if ram.is_empty() {
             return;
         }
@@ -1384,6 +1390,7 @@ mod tests {
         assert!(reads(&gm, ram.start..run.start, 0x5a));
         assert!(reads(&gm, run.end..ram.end, 0x5a));
 
+        vm.clear_host_shadow_regions();
         vm.hvf_vm
             .unmap_memory(ram.start, ram.end - ram.start)
             .unwrap();
@@ -1407,6 +1414,7 @@ mod tests {
         assert!(fp2 + 12 * MIB <= fp1, "fp1={fp1} fp2={fp2}");
         assert!(reads(&gm, ram.clone(), 0x3c));
 
+        vm.clear_host_shadow_regions();
         vm.hvf_vm
             .unmap_memory(ram.start, ram.end - ram.start)
             .unwrap();
@@ -1442,6 +1450,7 @@ mod tests {
         assert!(reads(&gm, ram.clone(), 0x22));
         assert!(reads(&gm, dax.clone(), 0x33));
 
+        vm.clear_host_shadow_regions();
         vm.hvf_vm.unmap_memory(firmware.start, 4 * MIB).unwrap();
         vm.hvf_vm.unmap_memory(ram.start, 8 * MIB).unwrap();
         vm.hvf_vm.unmap_memory(dax.start, 4 * MIB).unwrap();
@@ -1491,6 +1500,7 @@ mod tests {
                 .expect("concurrent host rw thread panicked during scrub");
         }
 
+        vm.clear_host_shadow_regions();
         vm.hvf_vm
             .unmap_memory(ram.start, ram.end - ram.start)
             .unwrap();
